@@ -8,6 +8,7 @@ if errorlevel 1 (
     python -m pip install -r requirements.txt
 )
 echo [2/2] Starting server at http://127.0.0.1:8848
+echo       (same Wi-Fi / LAN devices can use the LAN address printed below)
 start "" http://127.0.0.1:8848
 python server.py
 pause

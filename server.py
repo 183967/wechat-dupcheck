@@ -1,10 +1,11 @@
 """公众号文章查重站 —— 后端服务（FastAPI）。
 
-启动：python server.py  →  http://127.0.0.1:8848
+启动：python server.py  →  http://127.0.0.1:8848（同一局域网可用 http://<本机IP>:8848）
 """
 from __future__ import annotations
 
 import asyncio
+import socket
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from store import Store  # noqa: E402
 WEB_DIR = ROOT / "web"
 DATA_DIR = ROOT / "data"
 DATA_DIR.mkdir(exist_ok=True)
+PORT = 8848
 
 app = FastAPI(title="公众号文章查重", docs_url="/api/docs", openapi_url="/api/openapi.json")
 store = Store(DATA_DIR / "dedup.db")
@@ -124,9 +126,54 @@ async def favicon() -> Response:
     return Response(status_code=204)
 
 
+def _is_private_lan(ip: str) -> bool:
+    parts = ip.split(".")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return False
+    a, b = int(parts[0]), int(parts[1])
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
+def lan_addresses() -> list[str]:
+    """列出本机可被同一局域网访问的 IPv4 地址。
+
+    只优先报 192.168 / 10. / 172.16-31 这类内网地址，虚拟网卡（如 VPN 的 26.x）不占版面；
+    若一个内网地址都没有，则退回全部非回环地址，避免漏掉非常规网段。
+    """
+    found: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    # 兜底：直接问路由表选出来的本机出口地址
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("223.5.5.5", 53))
+        ip = probe.getsockname()[0]
+        probe.close()
+        if ip not in found:
+            found.append(ip)
+    except OSError:
+        pass
+    real = [ip for ip in found if not ip.startswith(("127.", "169.254."))]
+    private_lan = [ip for ip in real if _is_private_lan(ip)]
+    return private_lan or real or ["127.0.0.1"]
+
+
 def main() -> None:
-    print("公众号文章查重站已启动： http://127.0.0.1:8848")
-    uvicorn.run(app, host="127.0.0.1", port=8848, log_level="warning")
+    port = PORT
+    print("=" * 52)
+    print("稿查查 · 公众号文章查重站 已启动")
+    print(f"  本机访问     http://127.0.0.1:{port}")
+    for ip in lan_addresses():
+        print(f"  同一网络访问  http://{ip}:{port}")
+    print("  （手机 / 其它电脑连同一个 Wi-Fi 或路由器，用上面的地址）")
+    print("  Ctrl+C 停止服务")
+    print("=" * 52)
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -31,13 +31,59 @@ TEXT_DUP_THRESHOLD = 45.0     # 段落相似度达到多少算「重复段落」
 MIN_MATCH_CHARS = 18
 IMAGE_HASH_LIMIT = 18          # 单篇最多算几张图的指纹
 CANDIDATE_LIMIT = 9            # 最多抓几篇候选页面
-CANDIDATE_IMAGE_LIMIT = 4      # 每篇候选取前几张图算指纹
+CANDIDATE_IMAGE_LIMIT = 4       # 每篇候选取前几张图算指纹
 CANDIDATE_IMAGE_DOCS = 3       # 只对最相关的前几篇候选算图片指纹
 
 IMG_HEADERS = {
     "User-Agent": fetcher.UA,
     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
 }
+
+# 这些站点普遍会拦非浏览器访问，403 属于正常现象，单独给出更准确的说法
+ANTIBOT_HOSTS = (
+    "zhihu.com", "xiaohongshu.com", "weibo.com", "weibo.cn",
+    "douban.com", "bilibili.com", "toutiao.com", "kuaishou.com",
+)
+
+FAIL_LABELS = {
+    "blocked": "站点拒绝访问",
+    "ssl": "证书校验失败",
+    "timeout": "响应超时",
+    "http": "返回错误状态",
+    "notext": "没有抽到正文",
+    "short": "正文过短",
+    "other": "其它异常",
+}
+
+
+def _is_ssl_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "certificate" in text or "ssl" in text
+
+
+def explain_failure(url: str, reason: str) -> dict:
+    """把抓取异常翻成人能读懂的原因，前端按这个分组展示。"""
+    raw = reason or ""
+    text = raw.lower()
+    host = urlparse(url).netloc.lower()
+    if "certificate" in text or "ssl" in text:
+        code = "ssl"
+    elif "timeout" in text or "timed out" in text:
+        code = "timeout"
+    elif "403" in text or "401" in text or "429" in text:
+        code = "blocked"
+    elif "http" in text:
+        code = "http"
+    elif "没有抽取到正文" in raw:
+        code = "notext"
+    elif "正文过短" in raw:
+        code = "short"
+    else:
+        code = "other"
+    label = FAIL_LABELS[code]
+    if code == "blocked" and any(h in host for h in ANTIBOT_HOSTS):
+        label = "站点反爬拦截"
+    return {"code": code, "label": label, "host": host}
 
 
 class Task:
@@ -260,7 +306,12 @@ class DedupEngine:
                         )
                     return await self._load_generic_doc(client, cand)
                 except Exception as exc:  # noqa: BLE001
-                    failed.append({"url": cand.url, "title": cand.title, "reason": str(exc)[:80] or type(exc).__name__})
+                    failed.append({
+                        "url": cand.url,
+                        "title": cand.title,
+                        "provider": cand.provider,
+                        "reason": str(exc)[:120] or type(exc).__name__,
+                    })
                     return None
 
         loaded = await asyncio.gather(*(worker(c) for c in candidates)) if candidates else []
@@ -285,18 +336,25 @@ class DedupEngine:
             kept.append(doc)
         docs = kept
 
+        for item in failed:
+            item.update(explain_failure(item.get("url", ""), item.get("reason", "")))
+            task.log(f"跳过候选：{item.get('label')}（{item.get('host') or '未知站点'}）", "warn")
+
         if candidates:
             task.log(f"候选页面抓取：成功 {len([d for d in docs if d.kind == 'web'])} 篇，失败 {len(failed)} 篇")
         return docs, failed
 
     async def _load_generic_doc(self, client: httpx.AsyncClient, cand: websearch.Candidate) -> Doc:
         """非公众号页面：退化成通用正文抽取，够做指纹比对即可。"""
-        resp = await client.get(
-            cand.url,
-            headers={**websearch.SEARCH_HEADERS, "Referer": "https://www.so.com/"},
-            timeout=18,
-            follow_redirects=True,
-        )
+        headers = {**websearch.SEARCH_HEADERS, "Referer": "https://www.so.com/"}
+        try:
+            resp = await client.get(cand.url, headers=headers, timeout=18, follow_redirects=True)
+        except httpx.HTTPError as exc:
+            # 证书过期的站点很常见；这里只做公开只读抓取，单独放行一次重试
+            if not _is_ssl_error(exc):
+                raise
+            async with httpx.AsyncClient(verify=False, timeout=18, follow_redirects=True) as insecure:
+                resp = await insecure.get(cand.url, headers=headers)
         page = resp.text or ""
         if resp.status_code >= 400 or len(page) < 400:
             raise RuntimeError(f"HTTP {resp.status_code}")
@@ -613,7 +671,18 @@ class DedupEngine:
         if not web_docs:
             noticed.append("本次没有抓到可比对的公网候选页面，文字查重主要依赖本地指纹库。")
         if failed:
-            noticed.append(f"{len(failed)} 个候选页面抓取失败（可能需登录或被反爬拦截）。")
+            buckets: dict[str, list[str]] = {}
+            for item in failed:
+                buckets.setdefault(item.get("label", "其它异常"), []).append(item.get("host", ""))
+            parts = []
+            for label, hosts in sorted(buckets.items(), key=lambda kv: -len(kv[1])):
+                uniq = [h for h in dict.fromkeys(hosts) if h]
+                detail = "（" + "、".join(uniq) + "）" if 0 < len(uniq) <= 3 else ""
+                parts.append(f"{label} {len(hosts)} 篇{detail}")
+            noticed.append(
+                f"{len(failed)} 篇候选页面没能参与比对：" + "；".join(parts)
+                + "。这几篇的实际内容未计入统计，结果只会偏保守、不会多报重复。"
+            )
         limited = [p["provider"] for p in provider_status if not p.get("ok")]
         if limited:
             noticed.append("以下搜索引擎本次不可用：" + "、".join(limited) + "，结果可能不完整。")
@@ -650,7 +719,8 @@ class DedupEngine:
                 "candidateCount": len(docs),
                 "webCount": len(web_docs),
                 "corpusCount": len(corpus_docs),
-                "failed": failed[:6],
+                "failed": failed[:12],
+                "failedCount": len(failed),
             },
             "timings": {"total": round(time.time() - started, 1)},
         }

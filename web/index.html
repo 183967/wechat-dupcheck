@@ -360,6 +360,17 @@
   .sbar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#ffb27a,#dc3d33)}
   .snum{font-size:12.5px;color:var(--ink-2);text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
 
+  /* 未参与比对的候选 */
+  .failedbox{margin-top:14px;border:1px solid var(--line);border-radius:12px;background:#fff;padding:12px 15px}
+  .failedbox summary{cursor:pointer;font-size:12.5px;color:var(--ink-2);list-style:none;display:flex;align-items:center;gap:6px}
+  .failedbox summary::-webkit-details-marker{display:none}
+  .failedbox summary::before{content:"＋ ";color:#a8b0c4}
+  .failedbox[open] summary::before{content:"－ "}
+  .failrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:9px;font-size:12px;color:var(--muted)}
+  .failrow .ft{color:var(--ink-2);font-weight:500;max-width:min(100%,520px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .failrow .fl{font-size:11px;border-radius:6px;padding:1px 7px;background:var(--bad-soft);color:#a5241d;border:1px solid #f3d8d5;white-space:nowrap}
+  .failrow .fh{color:#a2a9bb}
+
   /* 空状态 */
   .empty{
     text-align:center;padding:44px 20px;border:1px dashed var(--line-strong);border-radius:14px;
@@ -1021,12 +1032,12 @@
 
   function renderSources(sources) {
     const pane = $("#paneSource");
+    let html;
     if (!sources.length) {
-      pane.innerHTML = emptyState("没有命中的来源页面", "本次检索到的候选页面与本文均无实质重合。");
-      return;
-    }
-    const sorted = sources.slice().sort((a, b) => b.similarity - a.similarity);
-    pane.innerHTML = `<div class="sourcelist">` + sorted.map((s) => `
+      html = emptyState("没有命中的来源页面", "本次检索到的候选页面与本文均无实质重合。");
+    } else {
+      const sorted = sources.slice().sort((a, b) => b.similarity - a.similarity);
+      html = `<div class="sourcelist">` + sorted.map((s) => `
       <div class="srow">
         <div class="st">
           <a href="${esc(s.url)}" target="_blank" rel="noopener" title="${esc(s.title)}">${esc(s.title || s.url)}</a>
@@ -1040,6 +1051,24 @@
         <div class="sbar"><i style="width:${Math.min(100, Math.max(2, s.similarity))}%"></i></div>
         <div class="snum">${Number(s.similarity).toFixed(1)}%</div>
       </div>`).join("") + `</div>`;
+    }
+    pane.innerHTML = html + failedBlock();
+  }
+
+  function failedBlock() {
+    const s = (state.data && state.data.search) || {};
+    const failed = s.failed || [];
+    if (!failed.length) return "";
+    const total = s.failedCount || failed.length;
+    return `<details class="failedbox">
+      <summary>另有 ${total} 篇候选页面没能比对，原因如下</summary>
+      ${failed.map((f) => `<div class="failrow">
+          <span class="fl">${esc(f.label || "抓取失败")}</span>
+          <span class="ft" title="${esc(f.title || f.url)}">${esc(f.title || f.url)}</span>
+          <span class="fh">${esc(f.host || hostOf(f.url))}</span>
+        </div>`).join("")}
+      <div class="failrow" style="color:#a2a9bb">这些页面没有进入统计，所以相似度只会偏保守：可能少报重复，不会多报。</div>
+    </details>`;
   }
 
   function emptyState(title, desc) {

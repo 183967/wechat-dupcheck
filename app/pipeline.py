@@ -49,6 +49,8 @@ FAIL_LABELS = {
     "blocked": "站点拒绝访问",
     "ssl": "证书校验失败",
     "timeout": "响应超时",
+    "network": "连接被中断",
+    "empty": "页面内容过少",
     "http": "返回错误状态",
     "notext": "没有抽到正文",
     "short": "正文过短",
@@ -59,6 +61,9 @@ FAIL_LABELS = {
 def _is_ssl_error(exc: Exception) -> bool:
     text = f"{type(exc).__name__} {exc}".lower()
     return "certificate" in text or "ssl" in text
+
+
+NETWORK_HINTS = ("connect", "reset", "disconnect", "eof", "broken pipe", "remoteprotocol", "getaddrinfo")
 
 
 def explain_failure(url: str, reason: str) -> dict:
@@ -72,6 +77,10 @@ def explain_failure(url: str, reason: str) -> dict:
         code = "timeout"
     elif "403" in text or "401" in text or "429" in text:
         code = "blocked"
+    elif "内容过少" in raw:
+        code = "empty"
+    elif any(h in text for h in NETWORK_HINTS):
+        code = "network"
     elif "http" in text:
         code = "http"
     elif "没有抽取到正文" in raw:
@@ -252,7 +261,7 @@ class DedupEngine:
         result = self._build_result(
             task, article, url, text_matches, doc_scores, text_score,
             image_entries, image_score, dup_images, docs, failed, provider_status,
-            len(units), total_norm, started,
+            len(units), total_norm, started, candidate_total=len(candidates),
         )
 
         # 入库：本次文章 + 指纹，供下次查重比对
@@ -292,25 +301,13 @@ class DedupEngine:
         async def worker(cand: websearch.Candidate) -> Doc | None:
             async with semaphore:
                 try:
-                    if "mp.weixin.qq.com" in cand.url:
-                        art = await fetcher.fetch_article(client, cand.url)
-                        return Doc(
-                            url=art.url,
-                            title=art.title or cand.title,
-                            account=art.account,
-                            provider=cand.provider,
-                            kind="web",
-                            paragraphs=art.paragraphs,
-                            images=[img for img in art.images if img.get("role") == "body"][:CANDIDATE_IMAGE_LIMIT],
-                            relevance=cand.relevance,
-                        )
-                    return await self._load_generic_doc(client, cand)
+                    return await self._fetch_candidate(client, cand)
                 except Exception as exc:  # noqa: BLE001
                     failed.append({
                         "url": cand.url,
                         "title": cand.title,
                         "provider": cand.provider,
-                        "reason": str(exc)[:120] or type(exc).__name__,
+                        "reason": (f"{type(exc).__name__}: {exc}".strip())[:120],
                     })
                     return None
 
@@ -344,6 +341,35 @@ class DedupEngine:
             task.log(f"候选页面抓取：成功 {len([d for d in docs if d.kind == 'web'])} 篇，失败 {len(failed)} 篇")
         return docs, failed
 
+    async def _fetch_candidate_once(self, client: httpx.AsyncClient, cand: websearch.Candidate) -> Doc:
+        if "mp.weixin.qq.com" in cand.url:
+            art = await fetcher.fetch_article(client, cand.url)
+            return Doc(
+                url=art.url,
+                title=art.title or cand.title,
+                account=art.account,
+                provider=cand.provider,
+                kind="web",
+                paragraphs=art.paragraphs,
+                images=[img for img in art.images if img.get("role") == "body"][:CANDIDATE_IMAGE_LIMIT],
+                relevance=cand.relevance,
+            )
+        return await self._load_generic_doc(client, cand)
+
+    async def _fetch_candidate(self, client: httpx.AsyncClient, cand: websearch.Candidate) -> Doc:
+        """并发抓 9 篇时候选站点常把连接直接掐断（ConnectError/RemoteProtocolError），
+        这类瞬时故障重试一次基本都能成，不重试就等于白丢一篇候选。"""
+        attempts = 2
+        last: Exception | None = None
+        for i in range(attempts):
+            try:
+                return await self._fetch_candidate_once(client, cand)
+            except httpx.TransportError as exc:  # 连接被重置 / 读超时 / 协议中断
+                last = exc
+                if i + 1 < attempts:
+                    await asyncio.sleep(0.7)
+        raise last  # type: ignore[misc]
+
     async def _load_generic_doc(self, client: httpx.AsyncClient, cand: websearch.Candidate) -> Doc:
         """非公众号页面：退化成通用正文抽取，够做指纹比对即可。"""
         headers = {**websearch.SEARCH_HEADERS, "Referer": "https://www.so.com/"}
@@ -356,8 +382,10 @@ class DedupEngine:
             async with httpx.AsyncClient(verify=False, timeout=18, follow_redirects=True) as insecure:
                 resp = await insecure.get(cand.url, headers=headers)
         page = resp.text or ""
-        if resp.status_code >= 400 or len(page) < 400:
+        if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}")
+        if len(page) < 400:
+            raise RuntimeError("页面内容过少（可能是登录墙或空响应）")
 
         title = cand.title
         m = re.search(r"<title[^>]*>(.*?)</title>", page, re.S)
@@ -630,7 +658,7 @@ class DedupEngine:
     def _build_result(
         self, task, article, url, text_matches, doc_scores, text_score,
         image_entries, image_score, dup_images, docs, failed, provider_status,
-        unit_count, total_norm, started,
+        unit_count, total_norm, started, candidate_total: int = 0,
     ) -> dict:
         has_images = bool(image_entries)
         # 只把「达到重复/高度相似」的图片计入总分；65%~78% 的疑似相似仅作提示，
@@ -716,7 +744,9 @@ class DedupEngine:
             "search": {
                 "providers": provider_status,
                 "queries": websearch.build_queries(article.title, article.paragraphs),
-                "candidateCount": len(docs),
+                "candidateCount": candidate_total or len(docs),
+                "candidateTotal": candidate_total,
+                "docsLoaded": len(docs),
                 "webCount": len(web_docs),
                 "corpusCount": len(corpus_docs),
                 "failed": failed[:12],
